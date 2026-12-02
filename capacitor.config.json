@@ -1,2 +1,1 @@
-{ "appId": "com.estateos.app", "appName": "ESTATE OS", "webDir": "www",
-  "server": { "url": "http://localhost:3000", "cleartext": true, "errorPath": "index.html" } }
+{ "appId": "com.estateos.app", "appName": "ESTATE OS", "webDir": "www", "android": { "backgroundColor": "#0a1020" } }

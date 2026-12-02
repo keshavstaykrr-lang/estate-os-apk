@@ -1,5 +1,6 @@
 name: Build ESTATE OS APK
 on: { push: { branches: [main] }, workflow_dispatch: {} }
+permissions: { contents: write }
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -9,12 +10,21 @@ jobs:
         with: { node-version: 20 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
+      - name: Create signing key once (kept in repo so updates install over old versions)
+        run: |
+          if [ ! -f keystore/estate.keystore ]; then
+            mkdir -p keystore
+            keytool -genkeypair -keystore keystore/estate.keystore -storepass estateos -keypass estateos -alias estate -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=EstateOS"
+            git config user.name github-actions; git config user.email actions@github.com
+            git add keystore/estate.keystore; git commit -m "Add signing key"; git push
+          fi
       - run: npm install
+      - run: node scripts/prepare.js
       - run: npx cap add android
       - run: npx cap sync android
-      - name: Allow http://localhost
-        run: sed -i 's/<application/<application android:usesCleartextTraffic="true"/' android/app/src/main/AndroidManifest.xml
-      - name: Build debug APK
+      - name: Use the fixed signing key
+        run: sed -i '0,/android {/s//android {\n    signingConfigs { debug { storeFile file("..\/..\/keystore\/estate.keystore"); storePassword "estateos"; keyAlias "estate"; keyPassword "estateos" } }/' android/app/build.gradle
+      - name: Build APK
         working-directory: android
         run: chmod +x gradlew && ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
