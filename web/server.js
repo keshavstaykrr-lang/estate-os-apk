@@ -48,6 +48,7 @@ const EXTRA = {
   content: ',(SELECT name FROM campaigns WHERE id=x.campaign_id) campaign_name',
   visits: ',(SELECT name FROM clients WHERE id=x.client_id) client_name,(SELECT phone FROM clients WHERE id=x.client_id) client_phone,(SELECT title FROM properties WHERE id=x.property_id) property_title',
   memory: ',(SELECT name FROM clients WHERE id=x.client_id) client_name',
+  followups: ',(SELECT phone FROM clients WHERE id=x.client_id) client_phone',
 };
 const ENUM = { bhk: ['2BHK','3BHK','4BHK'], stage: null, channel: ['WhatsApp','Email'], purpose: ['Sale','Rent'] };
 const STAGES = ['New Lead','Contacted','Interested','Site Visit Scheduled','Negotiation','Converted','Lost'];
@@ -72,7 +73,7 @@ function validate(table, body, partial) {
   if (out.status && table === 'outreach' && !OUT_STATUS.includes(out.status)) throw new HttpErr(400, 'invalid status');
   if (out.status && table === 'campaigns' && !['Planned','Running','Paused','Completed'].includes(out.status)) throw new HttpErr(400, 'invalid campaign status');
   if (out.status && table === 'content' && !['Draft','Scheduled','Posted manually'].includes(out.status)) throw new HttpErr(400, 'invalid content status');
-  if (out.kind && !['Instagram','Facebook','WhatsApp','Email','Other'].includes(out.kind)) throw new HttpErr(400, 'invalid content kind');
+  if (out.kind && table === 'content' && !['Instagram','Facebook','WhatsApp','Email','Other'].includes(out.kind)) throw new HttpErr(400, 'invalid content kind');
   if (out.channel && !ENUM.channel.includes(out.channel)) throw new HttpErr(400, 'channel must be WhatsApp or Email');
   if (out.email && !/^\S+@\S+\.\S+$/.test(out.email)) throw new HttpErr(400, 'invalid email');
   if (out.phone && !/^[+\d][\d\s-]{6,16}$/.test(out.phone)) throw new HttpErr(400, 'invalid phone');
@@ -326,6 +327,21 @@ async function api(req, res, url) {
     if (!Array.isArray(body.rows) || !body.rows.length) throw new HttpErr(400, 'No rows to import');
     if (p[1] === 'clients') return send(res, 200, importClients(uid, body.rows, body.source));
     if (p[1] === 'properties') return send(res, 200, importProperties(uid, body.rows));
+  }
+  if (p[0] === 'search') {
+    const qs = (url.searchParams.get('q') || '').replace(/[%_]/g, '').trim().slice(0, 60); if (qs.length < 2) return send(res, 200, { total: 0 });
+    const L = `%${qs.replace(/[%_]/g, '')}%`, dg = qs.replace(/\D/g, ''), D = dg.length >= 4 ? `%${dg}%` : null, ph = "REPLACE(REPLACE(REPLACE(COALESCE(phone,''),'+',''),' ',''),'-','')", cn = 'EXISTS(SELECT 1 FROM clients c WHERE c.id=x.client_id AND c.name LIKE ?)', pt = 'EXISTS(SELECT 1 FROM properties p WHERE p.id=x.property_id AND p.title LIKE ?)';
+    const out = {
+      clients: q(`SELECT id,name,phone,stage,pref_location FROM clients x WHERE user_id=? AND (name LIKE ? OR email LIKE ? OR pref_location LIKE ? OR notes LIKE ? OR source LIKE ? OR (? IS NOT NULL AND ${ph} LIKE ?)) ORDER BY id DESC LIMIT 8`, uid, L, L, L, L, L, D, D),
+      properties: q('SELECT id,title,bhk,price,purpose,location,city,status FROM properties WHERE user_id=? AND (title LIKE ? OR location LIKE ? OR city LIKE ? OR project_name LIKE ? OR builder LIKE ? OR owner_name LIKE ? OR owner_phone LIKE ? OR amenities LIKE ?) ORDER BY id DESC LIMIT 8', uid, L, L, L, L, L, L, L, L),
+      deals: q(`SELECT x.id,x.stage,x.value,(SELECT name FROM clients WHERE id=x.client_id) client_name,(SELECT title FROM properties WHERE id=x.property_id) property_title FROM deals x WHERE x.user_id=? AND (${cn} OR ${pt}) ORDER BY x.id DESC LIMIT 8`, uid, L, L),
+      followups: q(`SELECT x.id,x.due_date,x.note,x.done,(SELECT name FROM clients WHERE id=x.client_id) client_name FROM followups x WHERE x.user_id=? AND (x.note LIKE ? OR ${cn}) ORDER BY x.due_date DESC LIMIT 8`, uid, L, L),
+      visits: q(`SELECT x.id,x.visit_at,x.status,(SELECT name FROM clients WHERE id=x.client_id) client_name,(SELECT title FROM properties WHERE id=x.property_id) property_title FROM visits x WHERE x.user_id=? AND (x.feedback LIKE ? OR x.next_action LIKE ? OR ${cn} OR ${pt}) ORDER BY x.visit_at DESC LIMIT 8`, uid, L, L, L, L),
+      campaigns: q('SELECT id,name,platform,status FROM campaigns WHERE user_id=? AND (name LIKE ? OR platform LIKE ? OR notes LIKE ?) ORDER BY id DESC LIMIT 8', uid, L, L, L),
+      content: q('SELECT id,kind,title,scheduled_date FROM content WHERE user_id=? AND (title LIKE ? OR body LIKE ?) ORDER BY id DESC LIMIT 8', uid, L, L),
+      memory: q('SELECT id,note FROM memory WHERE user_id=? AND note LIKE ? ORDER BY id DESC LIMIT 8', uid, L),
+    };
+    out.total = Object.values(out).reduce((n, a) => n + a.length, 0); return send(res, 200, out);
   }
   if (p[0] === 'finance') return send(res, 200, finance(uid, url.searchParams.get('from') || undefined, url.searchParams.get('to') ? url.searchParams.get('to') + 'T99' : undefined));
   if (p[0] === 'images') {
