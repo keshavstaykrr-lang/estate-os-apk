@@ -1,5 +1,6 @@
-# ESTATE OS — standalone Android app
-Runs fully on the phone: no Termux, no server, no internet. Data is stored inside the app (SQLite via sql.js, saved in the app's storage).
+# ESTATE OS 2.0 — standalone Android app
+Runs fully on the phone: no Termux, no server. Data is stored inside the app (SQLite via sql.js).
 Build: push to GitHub (branch main) → Actions → "Build ESTATE OS APK" → download artifact → install app-debug.apk.
-To update the app UI/logic: copy new files into `web/` (server.js, ai.js, public/*), commit and push.
-IMPORTANT: uninstalling the app deletes its data. Use Settings → Download backup regularly.
+To change the app: update files in `web/` (server.js, ai.js, public files), commit, push.
+Uninstalling the app deletes its data — use Settings → Download backup regularly.
+See web/AUDIT.md for security notes.

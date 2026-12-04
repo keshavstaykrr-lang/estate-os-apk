@@ -22,6 +22,8 @@ jobs:
       - run: node scripts/prepare.js
       - run: npx cap add android
       - run: npx cap sync android
+      - name: Allow notifications (Android 13+)
+        run: grep -q POST_NOTIFICATIONS android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <application#' android/app/src/main/AndroidManifest.xml
       - name: Use the fixed signing key
         run: sed -i '0,/android {/s//android {\n    signingConfigs { debug { storeFile file("..\/..\/keystore\/estate.keystore"); storePassword "estateos"; keyAlias "estate"; keyPassword "estateos" } }/' android/app/build.gradle
       - name: Build APK
