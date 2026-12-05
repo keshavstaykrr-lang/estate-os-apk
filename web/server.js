@@ -28,6 +28,7 @@ CREATE INDEX IF NOT EXISTS i_ex ON expenses(user_id,expense_date); CREATE INDEX 
 for (const a of ["ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'owner'", "ALTER TABLE users ADD COLUMN plan TEXT DEFAULT 'free'", 'ALTER TABLE deals ADD COLUMN agent_pct REAL DEFAULT 0']) try { db.exec(a); } catch {}
 db.exec('DELETE FROM sessions WHERE expires<' + Date.now());
 const PLANS = { free: { properties: 50, clients: 200, ai: 'optional (your own key)' }, pro: { properties: 500, clients: 2000, ai: 'optional' }, business: { properties: 'unlimited', clients: 'unlimited', ai: 'optional', team: true } };
+const VERSION = '2.2', ERRLOG = [];
 const ROLES = ['owner', 'agent', 'viewer']; // architecture only: v2 has a single owner per workspace
 // Whitelisted columns per resource (also guards against SQL injection via keys)
 const R = {
@@ -58,7 +59,7 @@ const REQ = { properties: ['title','bhk'], clients: ['name'], followups: ['due_d
 
 const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 64).toString('hex');
 const q = (sql, ...a) => db.prepare(sql).all(...a), one = (sql, ...a) => db.prepare(sql).get(...a), run = (sql, ...a) => db.prepare(sql).run(...a);
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => { const d = new Date(), z = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`; }; // local date (India users: not UTC)
 const send = (res, code, obj, headers = {}) => { res.writeHead(code, { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', ...headers }); res.end(JSON.stringify(obj)); };
 class HttpErr extends Error { constructor(c, m) { super(m); this.code = c; } }
 
@@ -113,7 +114,7 @@ function reports(uid, from, to) {
   const revenue = deals.reduce((s, d) => s + d.value, 0), commission = deals.reduce((s, d) => s + d.value * d.commission_pct / 100, 0);
   return { leads: cl.length, byStage, bySource, outreach: { prepared: o.length, sent, responded, interested: o.filter(x => ['Interested','Meeting scheduled'].includes(x.status)).length, meetings: o.filter(x => x.status === 'Meeting scheduled').length, response_rate: pct(responded, sent) },
     conversion: { converted, rate: pct(converted, cl.length) }, deals_closed: deals.length, revenue, commission,
-    visits: visitStats(uid, from, to), properties_perf: propPerf(uid), finance: finance(uid, from, to),
+    visits: visitStats(uid, from, to), calls: callStats(uid, from, to), properties_perf: propPerf(uid), finance: finance(uid, from, to),
     campaigns: q("SELECT name,platform,budget,spent,status,(SELECT COUNT(*) FROM clients WHERE campaign_id=c.id) leads,(SELECT COUNT(*) FROM clients WHERE campaign_id=c.id AND stage='Converted') converted FROM campaigns c WHERE user_id=?", uid) };
 }
 function dashboard(uid) {
@@ -257,6 +258,28 @@ async function aiAsk(uid, body) {
     throw new HttpErr(400, 'unknown AI task');
   } catch (e) { if (e instanceof HttpErr) throw e; throw new HttpErr(502, String(e.message).split(s.api_key).join('***')); }
 }
+
+// ---------- call outcomes (after a phone call: log result, auto follow-up) ----------
+const CALL_OUT = { no_answer: ['No answer', 1], interested: ['Interested', 2], call_later: ['Call later', 1], site_visit: ['Site visit fixed', 0], not_interested: ['Not interested', 0], wrong_number: ['Wrong number', 0] };
+const CALL_LABELS = ['No answer', 'Interested', 'Call later', 'Site visit fixed', 'Not interested', 'Wrong number'];
+function logCall(uid, c, body) {
+  const o = CALL_OUT[body.outcome]; if (!o) throw new HttpErr(400, 'invalid outcome');
+  const note = String(body.note || '').trim().slice(0, 300), reason = String(body.reason || '').trim().slice(0, 60);
+  let fdate = body.followup_date || null; if (fdate && !/^\d{4}-\d{2}-\d{2}$/.test(fdate)) throw new HttpErr(400, 'invalid date');
+  if (!fdate && o[1]) fdate = new Date(Date.now() + o[1] * 864e5).toISOString().slice(0, 10);
+  const t = today(); let stage = c.stage;
+  const closed = run("UPDATE followups SET done=1 WHERE user_id=? AND client_id=? AND done=0 AND kind='Call' AND due_date<=?", uid, c.id, t).changes; // this call fulfils due/overdue call follow-ups
+  act(uid, c.id, `Call: ${o[0]}${reason ? ' (' + reason + ')' : ''}${note ? ' — ' + note : ''}`);
+  if (!['no_answer', 'wrong_number'].includes(body.outcome)) run('UPDATE clients SET last_contact=? WHERE id=? AND user_id=?', t, c.id, uid);
+  const setStage = x => { if (x !== stage) { act(uid, c.id, `Lead stage: ${stage} → ${x}`); run('UPDATE clients SET stage=? WHERE id=? AND user_id=?', x, c.id, uid); stage = x; } };
+  if (body.outcome === 'interested' && ['New Lead', 'Contacted'].includes(stage)) setStage('Interested');
+  if (['call_later', 'site_visit'].includes(body.outcome) && stage === 'New Lead') setStage('Contacted');
+  if (body.outcome === 'not_interested') { setStage('Lost'); run('UPDATE clients SET notes=? WHERE id=? AND user_id=?', ((c.notes ? c.notes + ' | ' : '') + 'Lost' + (reason ? ': ' + reason : '')).slice(0, 1000), c.id, uid); fdate = null; }
+  if (fdate) { run('INSERT INTO followups(user_id,client_id,due_date,kind,note) VALUES(?,?,?,?,?)', uid, c.id, fdate, 'Call', note || o[0]); act(uid, c.id, `Follow-up scheduled for ${fdate}`); }
+  let attempts = 0; for (const r of q("SELECT text FROM activities WHERE user_id=? AND client_id=? AND text LIKE 'Call:%' ORDER BY id DESC LIMIT 6", uid, c.id)) { if (r.text.startsWith('Call: No answer')) attempts++; else break; }
+  return { ok: 1, outcome: body.outcome, stage, followup_date: fdate, closed, attempts };
+}
+function callStats(uid, from, to) { const r = { total: 0 }; CALL_LABELS.forEach(l => r[l] = 0); q("SELECT text FROM activities WHERE user_id=? AND text LIKE 'Call:%' AND created_at>=? AND created_at<=?", uid, from, to).forEach(a => { const l = CALL_LABELS.find(x => a.text.startsWith('Call: ' + x)); if (l) { r[l]++; r.total++; } }); return r; }
 function seedDemo(uid) {
   if (one('SELECT id FROM clients WHERE user_id=? AND demo=1', uid)) return false;
   const P = [['Sunrise Heights 2BHK','2BHK','Sale','Sector 62','Noida',6500000,1050],['Green Valley 3BHK','3BHK','Sale','Sector 137','Noida',9800000,1550],['Palm Residency 4BHK','4BHK','Sale','Sector 50','Gurgaon',21000000,2600],['City Nest 2BHK Rental','2BHK','Rent','Sector 62','Noida',22000,980]];
@@ -303,6 +326,7 @@ async function api(req, res, url) {
     const pr = body.property_id ? one('SELECT * FROM properties WHERE id=? AND user_id=?', +body.property_id, uid) : null;
     return send(res, 200, await viaAI(uid, 'draft', body.channel === 'Email' ? 'email' : 'whatsapp', c, pr));
   }
+  if (p[0] === 'clients' && p[2] === 'call' && m === 'POST') { const c = one('SELECT * FROM clients WHERE id=? AND user_id=?', +p[1], uid); if (!c) throw new HttpErr(404, 'not found'); return send(res, 200, logCall(uid, c, body)); }
   if (p[0] === 'clients' && p[2] === 'matches') { const c = one('SELECT * FROM clients WHERE id=? AND user_id=?', +p[1], uid); if (!c) throw new HttpErr(404, 'not found'); return send(res, 200, match(uid, c)); }
   if (p[0] === 'clients' && p[2] === 'activities') return send(res, 200, q('SELECT * FROM activities WHERE user_id=? AND client_id=? ORDER BY id DESC', uid, +p[1]));
   if (p[0] === 'ai' && p[1] === 'settings') {
@@ -343,6 +367,7 @@ async function api(req, res, url) {
     };
     out.total = Object.values(out).reduce((n, a) => n + a.length, 0); return send(res, 200, out);
   }
+  if (p[0] === 'diag') return send(res, 200, { server_version: VERSION, counts: Object.fromEntries(['properties', 'clients', 'followups', 'visits', 'deals', 'campaigns', 'content', 'expenses', 'memory', 'outreach'].map(t => [t, one(`SELECT COUNT(*) n FROM ${t} WHERE user_id=?`, uid).n])), server_errors: ERRLOG.filter(e => e.uid === uid).slice(0, 10).map(({ t, path, msg }) => ({ t, path, msg })) });
   if (p[0] === 'finance') return send(res, 200, finance(uid, url.searchParams.get('from') || undefined, url.searchParams.get('to') ? url.searchParams.get('to') + 'T99' : undefined));
   if (p[0] === 'images') {
     const im = one('SELECT * FROM property_images WHERE id=? AND user_id=?', +p[1], uid); if (!im) throw new HttpErr(404, 'not found');
@@ -405,7 +430,7 @@ const server = http.createServer(async (req, res) => {
     const f = path.join(__dirname, 'public', url.pathname === '/' ? 'index.html' : path.normalize(url.pathname).replace(/^(\.\.[/\\])+/, ''));
     if (!f.startsWith(path.join(__dirname, 'public')) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); return res.end('Not found'); }
     res.writeHead(200, { 'Content-Type': MIME[path.extname(f)] || 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' }); fs.createReadStream(f).pipe(res);
-  } catch (e) { if (!(e instanceof HttpErr)) console.error(e); send(res, e.code || 500, { error: e instanceof HttpErr ? e.message : 'Server error' }); }
+  } catch (e) { if (!(e instanceof HttpErr)) { console.error(e); try { const sess = one('SELECT user_id FROM sessions WHERE token=?', cookie(req, 'sid') || ''); ERRLOG.unshift({ t: new Date().toISOString(), path: url.pathname.replace(/\d+/g, '#'), msg: String(e.message).slice(0, 200), uid: sess && sess.user_id }); ERRLOG.length = Math.min(ERRLOG.length, 50); } catch {} } send(res, e.code || 500, { error: e instanceof HttpErr ? e.message : 'Server error' }); }
 });
 if (require.main === module) server.listen(PORT, '0.0.0.0', () => console.log(`ESTATE OS running → http://localhost:${PORT}`));
 module.exports = { server };

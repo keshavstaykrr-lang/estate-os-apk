@@ -19,3 +19,8 @@
 - Password reset by e-mail is not possible without an e-mail service (architecture only). Roles (owner/agent/viewer) and plans (free/pro/business) are stored and shown but not enforced; billing is not active.
 - WhatsApp is never read or sent automatically: you paste Housing.com enquiry text, and use wa.me links to chat. Reminders are phone notifications from the installed Android app (not web push).
 - The signing key for the APK is stored in the GitHub repo by the workflow: make that repo private.
+
+## v2.2 additions
+- Problem report: built on the phone; names, phone numbers, e-mails and API keys are redacted from messages and notes; it lists only version, device, record counts, self-test results and recent error texts. Error log keeps the last 30 entries on the device only.
+- Call outcomes: validated enum, per-user isolation, dates validated; the app never reads your call log (it only asks you how the call went when you return).
+- Dates: "today" for follow-ups now uses the phone's local date (previously UTC, which was wrong between 00:00 and 05:30 IST).
